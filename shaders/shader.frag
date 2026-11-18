@@ -28,19 +28,19 @@ layout(set = 0, binding = 2, std430) readonly buffer SpotLightBuffer { SpotLight
 // Материал текущей модели — отдельный набор set 1.
 layout(set = 1, binding = 0) uniform ModelUBO {
     mat4 model;
-    vec4 albedo;
     vec4 specularAndShininess;
     vec4 emission;
 } material;
+layout(set = 1, binding = 1) uniform sampler2D albedoTexture;
 
 layout(location = 0) in vec3 worldPosition;
 layout(location = 1) in vec3 worldNormal;
-layout(location = 2) in vec3 vertexColor;
+layout(location = 2) in vec2 texCoord;
 layout(location = 0) out vec4 outColor;
 
 // Считает диффузную и зеркальную составляющие для одного направления света.
 // N — нормаль поверхности, V — направление к камере, L — направление к свету.
-vec3 evaluateBlinnPhong(vec3 N, vec3 V, vec3 L, vec3 radiance) {
+vec3 evaluateBlinnPhong(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 baseColor) {
     // Диффузная часть использует N·L, а блик — half-вектор между взглядом и светом.
     float nDotL = max(dot(N, L), 0.0);
     vec3 H = normalize(L + V);
@@ -48,7 +48,7 @@ vec3 evaluateBlinnPhong(vec3 N, vec3 V, vec3 L, vec3 radiance) {
         ? pow(max(dot(N, H), 0.0), max(material.specularAndShininess.w, 1.0))
         : 0.0;
     // Shininess задаёт степень: чем она выше, тем уже и резче блик.
-    return (material.albedo.rgb * vertexColor * nDotL + material.specularAndShininess.rgb * specular) * radiance;
+    return (baseColor * nDotL + material.specularAndShininess.rgb * specular) * radiance;
 }
 
 void main() {
@@ -60,13 +60,14 @@ void main() {
     vec3 N = normalize(worldNormal);
     // Направление от текущего фрагмента к наблюдателю.
     vec3 V = normalize(scene.cameraPosition.xyz - worldPosition);
-    vec3 baseColor = material.albedo.rgb * vertexColor;
+    // Базовое задание: одна альбедо-текстура без дополнительных эффектов.
+    vec3 baseColor = texture(albedoTexture, texCoord).rgb;
     // Ambient не зависит от ориентации поверхности и добавляется один раз.
     vec3 result = baseColor * scene.ambient.rgb * scene.ambient.a;
 
     // Направленный свет одинаково освещает все точки сцены, затухания по расстоянию нет.
     vec3 dirL = normalize(-scene.directionalDirection.xyz);
-    result += evaluateBlinnPhong(N, V, dirL, scene.directionalColor.rgb * scene.directionalColor.a);
+    result += evaluateBlinnPhong(N, V, dirL, scene.directionalColor.rgb * scene.directionalColor.a, baseColor);
 
     // Каждый точечный источник освещает поверхность из своей позиции во все стороны.
     for (uint i = 0; i < scene.lightCounts.x; ++i) {
@@ -75,7 +76,7 @@ void main() {
         float distanceSquared = max(dot(delta, delta), 0.0001);
         // Точечный свет ослабевает обратно пропорционально квадрату расстояния.
         result += evaluateBlinnPhong(N, V, normalize(delta),
-            light.colorIntensity.rgb * light.colorIntensity.a / distanceSquared);
+            light.colorIntensity.rgb * light.colorIntensity.a / distanceSquared, baseColor);
     }
 
     // Прожектор использует такое же затухание, дополнительно ограничивая вклад конусом.
@@ -88,7 +89,7 @@ void main() {
         // Плавно переходим от полного света внутри внутреннего угла к нулю снаружи.
         float cone = smoothstep(light.coneAngles.y, light.coneAngles.x, theta);
         result += evaluateBlinnPhong(N, V, normalize(delta),
-            light.colorIntensity.rgb * light.colorIntensity.a * cone / distanceSquared);
+            light.colorIntensity.rgb * light.colorIntensity.a * cone / distanceSquared, baseColor);
     }
 
     // Записываем суммарный цвет ambient, направленного, точечного и прожекторного света.

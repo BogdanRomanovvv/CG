@@ -11,6 +11,9 @@
 #include <string>
 #include <vector>
 
+#define STB_IMAGE_IMPLEMENTATION
+#include "../third_party/stb_image.h"
+
 #include <imgui.h>
 #include <vulkan/vulkan.h>
 
@@ -204,12 +207,12 @@ namespace
 
 	// Сетки
 
-	// Формат одной вершины: позиция, нормаль плоского освещения и цвет.
+	// Формат одной вершины: позиция, нормаль и координаты текстуры.
 	struct Vertex
 	{
 		float px, py, pz; // позиция
 		float nx, ny, nz; // нормаль грани (плоское затенение)
-		float r, g, b;	  // процедурный цвет
+		float u, v;       // текстурные координаты
 	};
 
 	constexpr size_t VERTEX_SIZE = sizeof(Vertex);
@@ -219,25 +222,23 @@ namespace
 	{
 		VkBuffer buffer = VK_NULL_HANDLE;
 		VmaAllocation allocation = VK_NULL_HANDLE;
-		uint32_t vertex_count = 0;
+		VkBuffer index_buffer = VK_NULL_HANDLE;
+		VmaAllocation index_allocation = VK_NULL_HANDLE;
+		uint32_t index_count = 0;
 	};
 
-	// Вычисляет процедурный цвет вершины по её локальной позиции.
-	Vec3 procedural_color(const Vec3 &p)
+	struct MeshData
 	{
-		return {
-			0.5f + 0.5f * p.x,
-			0.5f + 0.5f * p.y,
-			0.5f + 0.5f * p.z,
-		};
-	}
+		std::vector<Vertex> vertices;
+		std::vector<uint32_t> indices;
+	};
 
 	// Строит плоско-затенённую сетку из позиций вершин и списка граней.
 	// Каждая грань задаётся индексами вершин в циклическом порядке.
-	std::vector<Vertex> build_mesh(const std::vector<Vec3> &positions,
-								   const std::vector<std::vector<int>> &faces)
+	MeshData build_mesh(const std::vector<Vec3> &positions,
+					 const std::vector<std::vector<int>> &faces)
 	{
-		std::vector<Vertex> out;
+		MeshData out;
 		for (const auto &face : faces)
 		{
 			Vec3 centroid{0.0f, 0.0f, 0.0f};
@@ -254,25 +255,41 @@ namespace
 				normal = -normal;
 			}
 
-			// триангуляция веером выпуклого многоугольника
-			for (size_t k = 1; k + 1 < face.size(); ++k)
+			const uint32_t face_base = static_cast<uint32_t>(out.vertices.size());
+			std::vector<Vertex> face_vertices;
+			face_vertices.reserve(face.size());
+			for (int idx : face)
 			{
-				const Vec3 &a = positions[face[0]];
-				const Vec3 &b = positions[face[k]];
-				const Vec3 &c = positions[face[k + 1]];
-				for (const Vec3 *p : {&a, &b, &c})
-				{
-					const Vec3 color = procedural_color(*p);
-					out.push_back({p->x, p->y, p->z, normal.x, normal.y, normal.z,
-								   color.x, color.y, color.z});
-				}
+				const Vec3 &p = positions[idx];
+				const float u = 0.5f + std::atan2(p.z, p.x) / (2.0f * 3.14159265359f);
+				const float v = 0.5f - std::asin(std::clamp(p.y, -1.0f, 1.0f)) / 3.14159265359f;
+				face_vertices.push_back({p.x, p.y, p.z, normal.x, normal.y, normal.z, u, v});
+			}
+			// Разворачиваем UV через границу U=0/1 в короткую сторону тайла.
+			float min_u = face_vertices.front().u, max_u = face_vertices.front().u;
+			for (const Vertex &vertex : face_vertices)
+			{
+				min_u = std::min(min_u, vertex.u);
+				max_u = std::max(max_u, vertex.u);
+			}
+			if (max_u - min_u > 0.5f)
+				for (Vertex &vertex : face_vertices)
+					if (vertex.u < 0.5f) vertex.u += 1.0f;
+
+			out.vertices.insert(out.vertices.end(), face_vertices.begin(), face_vertices.end());
+			// Каждая пятиугольная/треугольная грань строится индексами веером.
+			for (uint32_t k = 1; k + 1 < face.size(); ++k)
+			{
+				out.indices.push_back(face_base);
+				out.indices.push_back(face_base + k);
+				out.indices.push_back(face_base + k + 1);
 			}
 		}
 		return out;
 	}
 
 	// Создаёт геометрию правильного додекаэдра: 20 вершин и 12 пятиугольных граней.
-	std::vector<Vertex> make_dodecahedron()
+	MeshData make_dodecahedron()
 	{
 		static const Vec3 vertices[20] = {
 			{-0.57735027f, -0.57735027f, -0.57735027f},
@@ -322,7 +339,7 @@ namespace
 	}
 
 	// Создаёт вспомогательный куб и преобразует его грани в список треугольников.
-	std::vector<Vertex> make_cube()
+	MeshData make_cube()
 	{
 		const float s = 1.0f / std::sqrt(3.0f); // описанный радиус ~1
 		const std::vector<Vec3> p = {
@@ -347,7 +364,7 @@ namespace
 	}
 
 	// Создаёт вспомогательный октаэдр из восьми треугольных граней.
-	std::vector<Vertex> make_octahedron()
+	MeshData make_octahedron()
 	{
 		const std::vector<Vec3> p = {
 			{1, 0, 0},
@@ -459,6 +476,139 @@ namespace
 		b.mapped = nullptr;
 	}
 
+	struct Texture
+	{
+		VkImage image = VK_NULL_HANDLE;
+		VmaAllocation allocation = VK_NULL_HANDLE;
+		VkImageView view = VK_NULL_HANDLE;
+		VkSampler sampler = VK_NULL_HANDLE;
+	};
+
+	VkCommandBuffer begin_one_time_command(VkCommandPool pool);
+	void end_one_time_command(VkCommandPool pool, VkCommandBuffer cb);
+
+	void transition_image(VkCommandBuffer cb, VkImage image, VkImageLayout old_layout,
+						  VkImageLayout new_layout)
+	{
+		VkImageMemoryBarrier barrier{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.oldLayout = old_layout,
+			.newLayout = new_layout,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = image,
+			.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+		};
+		VkPipelineStageFlags source_stage = old_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+			? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+		VkPipelineStageFlags destination_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		if (new_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+		{
+			barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+			destination_stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		}
+		else
+		{
+			barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		}
+		vkCmdPipelineBarrier(cb, source_stage, destination_stage, 0, 0, nullptr, 0,
+							 nullptr, 1, &barrier);
+	}
+
+	void destroy_texture(Texture &texture)
+	{
+		if (texture.sampler != VK_NULL_HANDLE)
+			vkDestroySampler(ctx.device, texture.sampler, nullptr);
+		if (texture.view != VK_NULL_HANDLE)
+			vkDestroyImageView(ctx.device, texture.view, nullptr);
+		if (texture.image != VK_NULL_HANDLE)
+			vmaDestroyImage(ctx.allocator, texture.image, texture.allocation);
+		texture = {};
+	}
+
+	Texture load_texture(const char *path, VkCommandPool pool)
+	{
+		int width = 0, height = 0, channels = 0;
+		stbi_uc *pixels = stbi_load(path, &width, &height, &channels, STBI_rgb_alpha);
+		if (!pixels)
+		{
+			std::cerr << "Failed to load texture: " << path << '\n';
+			return {};
+		}
+		const VkDeviceSize size = static_cast<VkDeviceSize>(width) * height * 4;
+		Buffer staging = create_buffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+		std::memcpy(staging.mapped, pixels, static_cast<size_t>(size));
+		stbi_image_free(pixels);
+
+		VkImageCreateInfo image_info{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+			.imageType = VK_IMAGE_TYPE_2D,
+			.format = VK_FORMAT_R8G8B8A8_SRGB,
+			.extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1},
+			.mipLevels = 1,
+			.arrayLayers = 1,
+			.samples = VK_SAMPLE_COUNT_1_BIT,
+			.tiling = VK_IMAGE_TILING_OPTIMAL,
+			.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+			.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+			.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+		};
+		VmaAllocationCreateInfo allocation_info{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+		Texture texture;
+		if (vmaCreateImage(ctx.allocator, &image_info, &allocation_info, &texture.image,
+						   &texture.allocation, nullptr) != VK_SUCCESS)
+		{
+			destroy_buffer(staging);
+			std::cerr << "Failed to create texture image\n";
+			return {};
+		}
+
+		VkCommandBuffer cb = begin_one_time_command(pool);
+		transition_image(cb, texture.image, VK_IMAGE_LAYOUT_UNDEFINED,
+						 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		VkBufferImageCopy copy{
+			.bufferOffset = 0,
+			.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+			.imageExtent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1},
+		};
+		vkCmdCopyBufferToImage(cb, staging.buffer, texture.image,
+							   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+		transition_image(cb, texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+						 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		end_one_time_command(pool, cb);
+		destroy_buffer(staging);
+
+		VkImageViewCreateInfo view_info{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+			.image = texture.image,
+			.viewType = VK_IMAGE_VIEW_TYPE_2D,
+			.format = VK_FORMAT_R8G8B8A8_SRGB,
+			.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+		};
+		if (vkCreateImageView(ctx.device, &view_info, nullptr, &texture.view) != VK_SUCCESS)
+		{
+			destroy_texture(texture);
+			return {};
+		}
+		VkSamplerCreateInfo sampler_info{
+			.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+			.magFilter = VK_FILTER_LINEAR,
+			.minFilter = VK_FILTER_LINEAR,
+			.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+			.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+			.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+			.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+			.maxLod = 1.0f,
+		};
+		if (vkCreateSampler(ctx.device, &sampler_info, nullptr, &texture.sampler) != VK_SUCCESS)
+		{
+			destroy_texture(texture);
+			return {};
+		}
+		return texture;
+	}
+
 	// Выделяет одноразовый командный буфер и начинает запись команд в него.
 	VkCommandBuffer begin_one_time_command(VkCommandPool pool)
 	{
@@ -510,15 +660,23 @@ namespace
 	}
 
 	// Создаёт vertex buffer для меша и загружает в него массив вершин.
-	Mesh create_mesh(const std::vector<Vertex> &vertices, VkCommandPool pool)
+	Mesh create_mesh(const MeshData &mesh_data, VkCommandPool pool)
 	{
 		Mesh mesh;
-		mesh.vertex_count = static_cast<uint32_t>(vertices.size());
-		const VkDeviceSize size = vertices.size() * VERTEX_SIZE;
-		Buffer vb = create_buffer(size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, false);
+		mesh.index_count = static_cast<uint32_t>(mesh_data.indices.size());
+		const VkDeviceSize vertex_size = mesh_data.vertices.size() * VERTEX_SIZE;
+		Buffer vb = create_buffer(vertex_size,
+			VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
 		mesh.buffer = vb.buffer;
 		mesh.allocation = vb.allocation;
-		upload_to_device_buffer(vb, vertices.data(), size, pool);
+		upload_to_device_buffer(vb, mesh_data.vertices.data(), vertex_size, pool);
+
+		const VkDeviceSize index_size = mesh_data.indices.size() * sizeof(uint32_t);
+		Buffer ib = create_buffer(index_size,
+			VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+		mesh.index_buffer = ib.buffer;
+		mesh.index_allocation = ib.allocation;
+		upload_to_device_buffer(ib, mesh_data.indices.data(), index_size, pool);
 		return mesh;
 	}
 
@@ -530,8 +688,11 @@ namespace
 			return;
 		}
 		vmaDestroyBuffer(ctx.allocator, mesh.buffer, mesh.allocation);
+		vmaDestroyBuffer(ctx.allocator, mesh.index_buffer, mesh.index_allocation);
 		mesh.buffer = VK_NULL_HANDLE;
 		mesh.allocation = VK_NULL_HANDLE;
+		mesh.index_buffer = VK_NULL_HANDLE;
+		mesh.index_allocation = VK_NULL_HANDLE;
 	}
 
 	// Состояние сцены
@@ -551,7 +712,6 @@ namespace
 	struct ModelUBO
 	{
 		Mat4 model;
-		float albedo[4];
 		float specular_and_shininess[4];
 		float emission[4];
 	};
@@ -560,8 +720,7 @@ namespace
 	struct SpotLightGPU { float position[4]; float direction[4]; float color_intensity[4]; float cone_angles[4]; };
 	struct LightVisual
 	{
-		Buffer ubo;
-		VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+		uint32_t model_slot = UINT32_MAX;
 	};
 	struct PointLightSettings
 	{
@@ -572,8 +731,8 @@ namespace
 	};
 	struct SpotLightSettings
 	{
-		Vec3 position{-1.5f, 2.2f, 1.5f};
-		Vec3 direction{0.4f, -0.6f, -0.7f};
+		Vec3 position{0.0f, 1.6f, 2.0f};
+		Vec3 direction{0.0f, -0.62f, -0.78f};
 		float color[3]{0.55f, 0.7f, 1.0f};
 		float intensity = 14.0f;
 		float inner_angle = 18.0f;
@@ -585,13 +744,11 @@ namespace
 	struct Object
 	{
 		Mesh mesh;
-		Buffer ubo;
-		VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+		uint32_t model_slot = UINT32_MAX;
 
 		Vec3 position{0.0f, 0.0f, 0.0f};
 		Vec3 rotation{0.0f, 0.0f, 0.0f}; // градусы
 		Vec3 scale_f{1.0f, 1.0f, 1.0f};
-		float albedo[3] = {1.0f, 1.0f, 1.0f};
 		float specular_color[3] = {0.8f, 0.8f, 0.8f};
 		float shininess = 48.0f;
 
@@ -644,7 +801,13 @@ namespace
 	VkDescriptorSetLayout object_layout = VK_NULL_HANDLE;
 	VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
 	VkDescriptorSet camera_set = VK_NULL_HANDLE;
+	VkDescriptorSet object_set = VK_NULL_HANDLE;
 	Buffer camera_ubo;
+	Buffer model_ubo_buffer;
+	VkDeviceSize model_ubo_stride = 0;
+	VkDeviceSize model_ubo_size = 0;
+	uint32_t next_model_slot = 0;
+	std::vector<uint32_t> free_model_slots;
 	Buffer point_light_ssbo;
 	Buffer spot_light_ssbo;
 	VkDeviceSize point_light_capacity = 0;
@@ -655,6 +818,8 @@ namespace
 	VkCommandPool command_pool = VK_NULL_HANDLE;
 
 	std::vector<Object> objects;
+	Texture albedo_texture;
+
 
 	// Записывает структуру с параметрами в отображённый uniform buffer.
 	void write_ubo(Buffer &buf, const void *data, VkDeviceSize size)
@@ -663,34 +828,42 @@ namespace
 		vmaFlushAllocation(ctx.allocator, buf.allocation, 0, size);
 	}
 
+	uint32_t allocate_model_slot()
+	{
+		if (!free_model_slots.empty())
+		{
+			const uint32_t slot = free_model_slots.back();
+			free_model_slots.pop_back();
+			return slot;
+		}
+		if (static_cast<VkDeviceSize>(next_model_slot + 1) * model_ubo_stride > model_ubo_size)
+			return UINT32_MAX;
+		return next_model_slot++;
+	}
+
+	void free_model_slot(uint32_t slot)
+	{
+		if (slot != UINT32_MAX)
+			free_model_slots.push_back(slot);
+	}
+
+	void write_model_ubo(uint32_t slot, const ModelUBO &ubo)
+	{
+		const VkDeviceSize offset = static_cast<VkDeviceSize>(slot) * model_ubo_stride;
+		std::memcpy(static_cast<uint8_t *>(model_ubo_buffer.mapped) + offset, &ubo, sizeof(ubo));
+		vmaFlushAllocation(ctx.allocator, model_ubo_buffer.allocation, offset, sizeof(ubo));
+	}
+
 	bool create_light_visual(LightVisual &visual)
 	{
-		// У каждого маркера свой UBO и дескриптор, чтобы фигуры могли иметь разные цвета и матрицы.
-		visual.ubo = create_buffer(sizeof(ModelUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
-		if (visual.ubo.buffer == VK_NULL_HANDLE) return false;
-		VkDescriptorSetAllocateInfo alloc{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-			.descriptorPool = descriptor_pool, .descriptorSetCount = 1, .pSetLayouts = &object_layout};
-		if (vkAllocateDescriptorSets(ctx.device, &alloc, &visual.descriptor_set) != VK_SUCCESS)
-		{
-			destroy_buffer(visual.ubo);
-			return false;
-		}
-		VkDescriptorBufferInfo info{visual.ubo.buffer, 0, sizeof(ModelUBO)};
-		VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-			.dstSet = visual.descriptor_set, .dstBinding = 0, .descriptorCount = 1,
-			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &info};
-		vkUpdateDescriptorSets(ctx.device, 1, &write, 0, nullptr);
-		return true;
+		visual.model_slot = allocate_model_slot();
+		return visual.model_slot != UINT32_MAX;
 	}
 
 	void destroy_light_visual(LightVisual &visual)
 	{
-		if (visual.descriptor_set != VK_NULL_HANDLE)
-		{
-			vkFreeDescriptorSets(ctx.device, descriptor_pool, 1, &visual.descriptor_set);
-			visual.descriptor_set = VK_NULL_HANDLE;
-		}
-		destroy_buffer(visual.ubo);
+		free_model_slot(visual.model_slot);
+		visual.model_slot = UINT32_MAX;
 	}
 
 	void destroy_point_light(PointLightSettings &light)
@@ -722,10 +895,9 @@ namespace
 		// Флаг emission переключает фрагментный шейдер на прямой вывод цвета без освещения.
 		ModelUBO ubo{};
 		ubo.model = model;
-		ubo.albedo[0] = ubo.albedo[1] = ubo.albedo[2] = 1.0f;
 		ubo.specular_and_shininess[3] = 1.0f;
 		ubo.emission[0] = color[0]; ubo.emission[1] = color[1]; ubo.emission[2] = color[2]; ubo.emission[3] = 1.0f;
-		write_ubo(visual.ubo, &ubo, sizeof(ModelUBO));
+		write_model_ubo(visual.model_slot, ubo);
 	}
 
 	VkDeviceSize light_buffer_size(size_t count, size_t item_size)
@@ -789,6 +961,12 @@ namespace application
 		Mesh dodecahedron = create_mesh(make_dodecahedron(), command_pool);
 		Mesh cube = create_mesh(make_cube(), command_pool);
 		Mesh octahedron = create_mesh(make_octahedron(), command_pool);
+		albedo_texture = load_texture("assets/gold_blue.png", command_pool);
+		if (albedo_texture.image == VK_NULL_HANDLE)
+		{
+			std::cerr << "Failed to initialize albedo texture\n";
+			return false;
+		}
 
 		objects.resize(3);
 		objects[0].mesh = dodecahedron;
@@ -802,9 +980,6 @@ namespace application
 
 		objects[1].position = {2.0f, -0.4f, 0.0f};
 		objects[1].scale_f = {0.55f, 0.55f, 0.55f};
-		objects[1].albedo[0] = 1.0f;
-		objects[1].albedo[1] = 1.0f;
-		objects[1].albedo[2] = 1.0f;
 		objects[1].visible = true;
 
 		objects[2].position = {-2.0f, -0.4f, 0.0f};
@@ -832,16 +1007,23 @@ namespace application
 			return false;
 		}
 
-		VkDescriptorSetLayoutBinding object_binding = {
+		VkDescriptorSetLayoutBinding object_bindings[] = {
+		{
 			.binding = 0,
-			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
 			.descriptorCount = 1,
 			.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-		};
+		},
+		{
+			.binding = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.descriptorCount = 1,
+			.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+		}};
 		VkDescriptorSetLayoutCreateInfo object_layout_info = {
 			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-			.bindingCount = 1,
-			.pBindings = &object_binding,
+			.bindingCount = 2,
+			.pBindings = object_bindings,
 		};
 		if (vkCreateDescriptorSetLayout(ctx.device, &object_layout_info, nullptr, &object_layout) != VK_SUCCESS)
 		{
@@ -849,18 +1031,19 @@ namespace application
 			return false;
 		}
 
-		// 4. Пул дескрипторов: один набор для камеры и отдельный набор для каждого объекта.
-		const uint32_t object_count = static_cast<uint32_t>(objects.size());
+		// 4. Один общий набор модели/текстуры дополняет набор камеры.
 		constexpr uint32_t visual_descriptor_capacity = 4096;
 		VkDescriptorPoolSize pool_sizes[] = {
-			{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = object_count + 1 + visual_descriptor_capacity},
+			{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1},
+			{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .descriptorCount = 1},
 			{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 2},
+			{.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1},
 		};
 		VkDescriptorPoolCreateInfo pool_create = {
 			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
 			.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-			.maxSets = object_count + 1 + visual_descriptor_capacity,
-			.poolSizeCount = 2,
+			.maxSets = 2,
+			.poolSizeCount = 4,
 			.pPoolSizes = pool_sizes,
 		};
 		if (vkCreateDescriptorPool(ctx.device, &pool_create, nullptr, &descriptor_pool) != VK_SUCCESS)
@@ -915,38 +1098,70 @@ namespace application
 		};
 		vkUpdateDescriptorSets(ctx.device, 3, scene_writes, 0, nullptr);
 
-		// 6. Для каждого объекта создаются собственные UBO и descriptor set.
-		for (Object &obj : objects)
+		// 6. Модельные UBO лежат записями в одном динамическом буфере.
+		VkPhysicalDeviceProperties device_properties{};
+		vkGetPhysicalDeviceProperties(ctx.physical_device, &device_properties);
+		const VkDeviceSize alignment = std::max<VkDeviceSize>(
+			device_properties.limits.minUniformBufferOffsetAlignment, 1);
+		model_ubo_stride = (sizeof(ModelUBO) + alignment - 1) / alignment * alignment;
+		model_ubo_size = model_ubo_stride * (objects.size() + visual_descriptor_capacity);
+		if (model_ubo_size > UINT32_MAX)
 		{
-			obj.ubo = create_buffer(sizeof(ModelUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
-
-			VkDescriptorSetAllocateInfo alloc = {
-				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-				.descriptorPool = descriptor_pool,
-				.descriptorSetCount = 1,
-				.pSetLayouts = &object_layout,
-			};
-			if (vkAllocateDescriptorSets(ctx.device, &alloc, &obj.descriptor_set) != VK_SUCCESS)
-			{
-				std::cerr << "Failed to allocate object descriptor set\n";
-				return false;
-			}
-
-			VkDescriptorBufferInfo buffer_info = {
-				.buffer = obj.ubo.buffer,
-				.offset = 0,
-				.range = sizeof(ModelUBO),
-			};
-			VkWriteDescriptorSet write = {
-				.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-				.dstSet = obj.descriptor_set,
-				.dstBinding = 0,
-				.descriptorCount = 1,
-				.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-				.pBufferInfo = &buffer_info,
-			};
-			vkUpdateDescriptorSets(ctx.device, 1, &write, 0, nullptr);
+			std::cerr << "Dynamic model UBO exceeds Vulkan's 32-bit dynamic-offset range\n";
+			return false;
 		}
+		model_ubo_buffer = create_buffer(model_ubo_size, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
+		next_model_slot = static_cast<uint32_t>(objects.size());
+		for (uint32_t i = 0; i < objects.size(); ++i)
+			objects[i].model_slot = i;
+
+		VkDescriptorSetAllocateInfo object_alloc = {
+			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+			.descriptorPool = descriptor_pool,
+			.descriptorSetCount = 1,
+			.pSetLayouts = &object_layout,
+		};
+		if (vkAllocateDescriptorSets(ctx.device, &object_alloc, &object_set) != VK_SUCCESS)
+		{
+			std::cerr << "Failed to allocate shared object descriptor set\n";
+			return false;
+		}
+		VkDescriptorBufferInfo model_buffer_info{
+			model_ubo_buffer.buffer, 0, sizeof(ModelUBO)};
+		VkWriteDescriptorSet model_write{
+			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			.dstSet = object_set,
+			.dstBinding = 0,
+			.descriptorCount = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+			.pBufferInfo = &model_buffer_info};
+		VkDescriptorImageInfo image_info{albedo_texture.sampler, albedo_texture.view,
+			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+		VkWriteDescriptorSet image_write{
+			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			.dstSet = object_set,
+			.dstBinding = 1,
+			.descriptorCount = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.pImageInfo = &image_info};
+		const VkWriteDescriptorSet object_writes[] = {model_write, image_write};
+		vkUpdateDescriptorSets(ctx.device, 2, object_writes, 0, nullptr);
+
+		// В сцене сразу есть один настраиваемый прожектор с визуализацией.
+		// Иначе после перезапуска вектор источников пуст и прожектор не виден,
+		// пока пользователь не нажмёт Add spot light.
+		SpotLightSettings default_spot{};
+		bool spot_visuals_ready = true;
+		for (LightVisual &visual : default_spot.visuals)
+			spot_visuals_ready = create_light_visual(visual) && spot_visuals_ready;
+		if (!spot_visuals_ready)
+		{
+			for (LightVisual &visual : default_spot.visuals)
+				destroy_light_visual(visual);
+			std::cerr << "Failed to create default spotlight visuals\n";
+			return false;
+		}
+		spot_lights.push_back(default_spot);
 
 		// 7. Макет пайплайна связывает layout камеры и layout объекта с шейдерами.
 		const VkDescriptorSetLayout layouts[] = {camera_layout, object_layout};
@@ -983,7 +1198,7 @@ namespace application
 		};
 		const VkPipelineShaderStageCreateInfo stages[] = {vert_stage, frag_stage};
 
-		// Описание формата Vertex: позиция, нормаль и процедурный цвет.
+		// Описание формата Vertex: позиция, нормаль, цвет и UV.
 		const VkVertexInputBindingDescription binding = {
 			.binding = 0,
 			.stride = VERTEX_SIZE,
@@ -992,7 +1207,7 @@ namespace application
 		const VkVertexInputAttributeDescription attributes[] = {
 			{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
 			{1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, nx)},
-			{2, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, r)},
+			{2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, u)},
 		};
 		VkPipelineVertexInputStateCreateInfo vertex_input = {
 			.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
@@ -1109,11 +1324,12 @@ namespace application
 		for (Object &obj : objects)
 		{
 			destroy_mesh(obj.mesh);
-			destroy_buffer(obj.ubo);
 		}
+		destroy_texture(albedo_texture);
 		for (PointLightSettings &light : point_lights) destroy_point_light(light);
 		for (SpotLightSettings &light : spot_lights) destroy_spot_light(light);
 		destroy_buffer(camera_ubo);
+		destroy_buffer(model_ubo_buffer);
 		destroy_buffer(point_light_ssbo);
 		destroy_buffer(spot_light_ssbo);
 
@@ -1209,7 +1425,6 @@ namespace application
 
 		ImGui::Separator();
 		ImGui::Text("Material (Blinn-Phong)");
-		ImGui::ColorEdit3("Albedo", dodecahedron.albedo);
 		ImGui::ColorEdit3("Specular color", dodecahedron.specular_color);
 		ImGui::SliderFloat("Shininess", &dodecahedron.shininess, 1.0f, 256.0f, "%.0f");
 
@@ -1310,7 +1525,6 @@ namespace application
 				ImGui::PushID(static_cast<int>(i));
 				if (ImGui::TreeNode("Material"))
 				{
-					ImGui::ColorEdit3("Albedo", obj.albedo);
 					ImGui::ColorEdit3("Specular color", obj.specular_color);
 					ImGui::SliderFloat("Shininess", &obj.shininess, 1.0f, 256.0f, "%.0f");
 					ImGui::TreePop();
@@ -1454,12 +1668,10 @@ namespace application
 			ubo.model = obj.model_matrix();
 			for (int c = 0; c < 3; ++c)
 			{
-				ubo.albedo[c] = obj.albedo[c];
 				ubo.specular_and_shininess[c] = obj.specular_color[c];
 			}
-			ubo.albedo[3] = 1.0f;
 			ubo.specular_and_shininess[3] = obj.shininess;
-			write_ubo(obj.ubo, &ubo, sizeof(ModelUBO));
+			write_model_ubo(obj.model_slot, ubo);
 		}
 
 		// Запись команд: очистка кадра, render pass, pipeline и draw-вызовы.
@@ -1508,18 +1720,20 @@ namespace application
 		vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
 								0, 1, &camera_set, 0, nullptr);
 
-		// Каждый объект использует собственный набор дескрипторов (набор дескрипторов 1).
+		// Объекты используют один набор: динамический offset выбирает запись модели.
 		for (const Object &obj : objects)
 		{
 			if (!obj.visible)
 			{
 				continue;
 			}
+			const uint32_t model_offset = static_cast<uint32_t>(obj.model_slot * model_ubo_stride);
 			vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
-									1, 1, &obj.descriptor_set, 0, nullptr);
+									1, 1, &object_set, 1, &model_offset);
 			VkDeviceSize offset = 0;
 			vkCmdBindVertexBuffers(cb, 0, 1, &obj.mesh.buffer, &offset);
-			vkCmdDraw(cb, obj.mesh.vertex_count, 1, 0, 0);
+			vkCmdBindIndexBuffer(cb, obj.mesh.index_buffer, 0, VK_INDEX_TYPE_UINT32);
+			vkCmdDrawIndexed(cb, obj.mesh.index_count, 1, 0, 0, 0);
 		}
 
 		// Визуализации рисуются тем же мешем, но emissive-ветка шейдера не освещает их.
@@ -1528,11 +1742,13 @@ namespace application
 			const Mesh &marker_mesh = objects[1].mesh;
 			VkDeviceSize marker_offset = 0;
 			vkCmdBindVertexBuffers(cb, 0, 1, &marker_mesh.buffer, &marker_offset);
+			vkCmdBindIndexBuffer(cb, marker_mesh.index_buffer, 0, VK_INDEX_TYPE_UINT32);
 			auto draw_visual = [&](const LightVisual &visual)
 			{
+				const uint32_t model_offset = static_cast<uint32_t>(visual.model_slot * model_ubo_stride);
 				vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
-					1, 1, &visual.descriptor_set, 0, nullptr);
-				vkCmdDraw(cb, marker_mesh.vertex_count, 1, 0, 0);
+					1, 1, &object_set, 1, &model_offset);
+				vkCmdDrawIndexed(cb, marker_mesh.index_count, 1, 0, 0, 0);
 			};
 			for (const PointLightSettings &light : point_lights) draw_visual(light.marker);
 			for (const SpotLightSettings &light : spot_lights)
