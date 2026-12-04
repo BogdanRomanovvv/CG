@@ -10,11 +10,13 @@ layout(location = 2) in vec2 inTexCoord;
 layout(set = 0, binding = 0) uniform SceneUBO {
     mat4 view;
     mat4 proj;
+    mat4 lightViewProj;
     vec4 cameraPosition;
     vec4 ambient;
     vec4 directionalDirection;
     vec4 directionalColor;
     uvec4 lightCounts;
+    vec4 shadowParams;
 } scene;
 
 // Набор модели (set 1): трансформация и свойства материала текущего объекта.

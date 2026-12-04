@@ -16,12 +16,15 @@ struct SpotLight {
 layout(set = 0, binding = 0) uniform SceneUBO {
     mat4 view;
     mat4 proj;
+    mat4 lightViewProj;
     vec4 cameraPosition;
     vec4 ambient;
     vec4 directionalDirection;
     vec4 directionalColor;
     uvec4 lightCounts;
+    vec4 shadowParams;
 } scene;
+layout(set = 0, binding = 3) uniform sampler2DShadow shadowMap;
 // Runtime-массивы в storage buffers: размер задаётся CPU, фиксированного лимита в GLSL нет.
 layout(set = 0, binding = 1, std430) readonly buffer PointLightBuffer { PointLight pointLights[]; } points;
 layout(set = 0, binding = 2, std430) readonly buffer SpotLightBuffer { SpotLight spotLights[]; } spots;
@@ -67,7 +70,15 @@ void main() {
 
     // Направленный свет одинаково освещает все точки сцены, затухания по расстоянию нет.
     vec3 dirL = normalize(-scene.directionalDirection.xyz);
-    result += evaluateBlinnPhong(N, V, dirL, scene.directionalColor.rgb * scene.directionalColor.a, baseColor);
+    vec4 lightClip = scene.lightViewProj * vec4(worldPosition, 1.0);
+    vec3 shadowCoord = lightClip.xyz / lightClip.w;
+    shadowCoord.xy = shadowCoord.xy * 0.5 + 0.5;
+    float visibility = 1.0;
+    if (all(greaterThanEqual(shadowCoord.xy, vec2(0.0))) && all(lessThanEqual(shadowCoord.xy, vec2(1.0))) &&
+        shadowCoord.z >= 0.0 && shadowCoord.z <= 1.0) {
+        visibility = texture(shadowMap, vec3(shadowCoord.xy, shadowCoord.z - scene.shadowParams.x));
+    }
+    result += evaluateBlinnPhong(N, V, dirL, scene.directionalColor.rgb * scene.directionalColor.a * visibility, baseColor);
 
     // Каждый точечный источник освещает поверхность из своей позиции во все стороны.
     for (uint i = 0; i < scene.lightCounts.x; ++i) {
